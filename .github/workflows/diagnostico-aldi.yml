@@ -1,5 +1,4 @@
-
-name: Diagnostico Aldi sin IA
+name: Diagnostico Aldi y extraccion
 
 "on":
   workflow_dispatch:
@@ -10,7 +9,7 @@ permissions:
 jobs:
   diagnostico:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Descargar repositorio
@@ -29,7 +28,7 @@ jobs:
       - name: Instalar Chromium
         run: playwright install --with-deps chromium
 
-      - name: Diagnosticar Aldi sin IA
+      - name: Diagnosticar y descargar folleto Aldi
         id: aldi
         run: |
           set +e
@@ -40,7 +39,6 @@ jobs:
 
           RESULT=$?
           echo "exit_code=$RESULT" >> "$GITHUB_OUTPUT"
-
           if [ "$RESULT" -eq 0 ] || [ "$RESULT" -eq 2 ]; then
             echo "Diagnóstico terminado."
           else
@@ -48,35 +46,38 @@ jobs:
             exit "$RESULT"
           fi
 
-      - name: Extraer productos de Aldi
+      - name: Extraer candidatos de productos (sin IA ni OCR)
         if: steps.aldi.outputs.exit_code == '0' || steps.aldi.outputs.exit_code == '2'
         run: |
           PDF_PATH="$(find diagnosticos/aldi -type f -name '*.pdf' | head -n 1)"
-
           if [ -z "$PDF_PATH" ]; then
             echo "No se ha encontrado el PDF descargado."
             exit 1
           fi
-
           python -u aldi_extractor.py \
             --pdf "$PDF_PATH" \
             --out "diagnosticos/aldi/aldi_candidates.json" \
             --pages "5,8,10,12,43"
 
-      - name: Guardar resultados de extracción
+      - name: Guardar diagnóstico y extracción
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: resultados-extraccion-aldi
-          path: diagnosticos/aldi/aldi_candidates.json
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Guardar resultados
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: resultados-diagnostico-aldi
+          name: resultados-aldi-diagnostico-y-extraccion
           path: diagnosticos/aldi/
           if-no-files-found: warn
           retention-days: 14
+
+  tests-extractor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Instalar PyMuPDF
+        run: pip install "pymupdf>=1.24,<2"
+      - name: Ejecutar pruebas del extractor
+        run: python -m unittest discover -s tests -v
