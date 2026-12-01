@@ -1,0 +1,97 @@
+
+name: Diagnóstico Aldi sin IA
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "URL del folleto Aldi"
+        required: true
+        default: "https://www.aldi.es/folleto/semanal-49-2026.html?page=1"
+        type: string
+      region:
+        description: "Región"
+        required: true
+        default: "Península"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostico-aldi
+  cancel-in-progress: false
+
+jobs:
+  diagnostico:
+    name: Descargar y analizar folleto Aldi
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Instalar dependencias mínimas
+        run: |
+          python -m pip install --upgrade pip
+          pip install "playwright>=1.40,<2" "pymupdf>=1.24,<2"
+
+      - name: Instalar Chromium
+        run: |
+          playwright install --with-deps chromium
+
+      - name: Ejecutar diagnóstico Aldi sin IA
+        id: diagnosis
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set +e
+
+          python -u diagnostico_aldi.py \
+            --url "${{ inputs.url }}" \
+            --region "${{ inputs.region }}" \
+            --out diagnosticos/aldi
+
+          RESULT=$?
+
+          echo "exit_code=$RESULT" >> "$GITHUB_OUTPUT"
+
+          if [ "$RESULT" -eq 0 ]; then
+            echo "PDF descargado correctamente."
+          elif [ "$RESULT" -eq 2 ]; then
+            echo "No se ha detectado el PDF. Se conservará el informe para investigar."
+          else
+            echo "Error inesperado durante el diagnóstico: $RESULT"
+            exit "$RESULT"
+          fi
+
+      - name: Publicar resultados del diagnóstico
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostico-aldi-${{ github.run_number }}
+          path: diagnosticos/aldi/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Resumen
+        if: always()
+        run: |
+          echo "## Diagnóstico Aldi" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "URL: ${{ inputs.url }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f diagnosticos/aldi/diagnostico_aldi.json ]; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            python -c "import json; d=json.load(open('diagnosticos/aldi/diagnostico_aldi.json', encoding='utf-8')); print(json.dumps({'resultado': d.get('resultado'), 'pdf': d.get('pdf'), 'enlaces': len(d.get('enlaces_descarga', [])), 'respuestas_pdf': len(d.get('respuestas_pdf', [])), 'ia_utilizada': d.get('ia_utilizada')}, ensure_ascii=False, indent=2))" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No se pudo generar el informe JSON." >> "$GITHUB_STEP_SUMMARY"
+          fi
