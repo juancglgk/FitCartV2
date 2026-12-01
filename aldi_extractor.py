@@ -33,7 +33,7 @@ FOOD_HINTS = {
     "langostino", "gambón", "camarón", "nachos", "patatas", "burger",
     "minipan", "knoppers", "tortitas", "bombones", "congeladas",
     "mandarina", "zanahoria", "albóndigas", "chorizo", "vino", "embutidos",
-    "calabacín", "champiñones", "tomate", "pimiento", "patata", "naranja",
+    "calabacín", "champiñones", "tomate", "pimiento", "patata", "mix de verduras", "naranja",
     "manzana", "caqui", "granada", "pera", "mejillón", "codillo",
     "mayonesa", "refresco", "turrón", "panettone", "frutas deshidratadas",
     "marisco", "carne", "lomo", "redondo", "solomillo", "gildas",
@@ -50,6 +50,10 @@ UNIT_PRICE_RE = re.compile(
     r"(\d+[.,]\d{2})\s*€?\s*/\s*(kg|g|l|ml|unidad|cápsula|par|metro)",
     re.IGNORECASE,
 )
+SECTION_ONLY = {
+    "carnes", "pescados", "embutidos", "quesos semicurados",
+    "fruta y verdura", "vinos", "lun. 30/11 – dom. 6/12",
+}
 PROMO_RE = re.compile(
     r"2ª\s*UD\.?\s*AL\s*-?\s*50\s*%|"
     r"2ª\s*UD\.?\s*AL\s*-?\s*\d+\s*%|"
@@ -66,12 +70,14 @@ def block_record(block: tuple) -> dict[str, Any]:
     x0, y0, x1, y1, text = block[:5]
     return {
         "bbox": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
-        "text": clean_text(text),
+        "text": "\n".join(clean_text(line) for line in text.splitlines() if clean_text(line)),
     }
 
 
 def is_food_candidate(text: str) -> bool:
-    low = text.casefold()
+    low = clean_text(text).casefold().strip("® ")
+    if low in SECTION_ONLY or low.startswith("lun. "):
+        return False
     if any(term in low for term in NON_FOOD_HINTS):
         return False
     has_food_hint = any(term in low for term in FOOD_HINTS)
@@ -115,8 +121,41 @@ def distance_between(a: list[float], b: list[float]) -> float:
     return ((ax - bx) ** 2 + (1.35 * (ay - by)) ** 2) ** 0.5
 
 
+def split_merged_product_blocks(block: dict[str, Any]) -> list[dict[str, Any]]:
+    """Split a PDF text block when separate product cards were merged.
+
+    PDF text extraction sometimes joins adjacent cards into one block. A new
+    product-looking line starts a new candidate; descriptive continuation
+    lines remain attached to the preceding product. Coordinates are retained
+    as the source block bounds, so split candidates are still review-only.
+    """
+    lines = [clean_text(line) for line in block["text"].splitlines() if clean_text(line)]
+    if len(lines) < 2:
+        return [block]
+
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    for line in lines:
+        low = line.casefold().lstrip("® ")
+        starts_product = any(low.startswith(term) for term in FOOD_HINTS)
+        # Do not split on a food word embedded in a description or on labels.
+        if (starts_product and current and is_food_candidate(" ".join(current))
+                and (PRICE_RE.search(" ".join(current)) or QUANTITY_RE.search(" ".join(current)))):
+            chunks.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        chunks.append(current)
+
+    if len(chunks) == 1:
+        return [block]
+    return [{**block, "text": " ".join(chunk)} for chunk in chunks]
+
+
 def extract_page(page: fitz.Page, page_number: int) -> list[dict[str, Any]]:
     raw_blocks = [block_record(b) for b in page.get_text("blocks") if len(b) >= 5 and str(b[4]).strip()]
+    raw_blocks = [piece for block in raw_blocks for piece in split_merged_product_blocks(block)]
     full_text = " ".join(b["text"] for b in raw_blocks)
     prices = price_blocks(raw_blocks)
     candidates = []
@@ -128,7 +167,13 @@ def extract_page(page: fitz.Page, page_number: int) -> list[dict[str, Any]]:
 
         # A text block may contain its own price; otherwise list nearby price
         # blocks as candidates for human review, never silently assign one.
-        embedded_prices = PRICE_RE.findall(text)
+        # Separate shelf-price candidates from €/kg or €/l unit prices and
+        # package quantities. This prevents 3.63 €/kg being mistaken for
+        # the product price when the actual pack price is 1.09 €.
+        retail_text = UNIT_PRICE_RE.sub(" ", text)
+        retail_text = QUANTITY_RE.sub(" ", retail_text)
+        retail_prices = PRICE_RE.findall(retail_text)
+        embedded_prices = retail_prices
         nearby = sorted(
             (
                 {
@@ -150,6 +195,7 @@ def extract_page(page: fitz.Page, page_number: int) -> list[dict[str, Any]]:
         candidates.append({
             "name_or_description": text,
             "embedded_prices": embedded_prices,
+            "retail_price_candidates": retail_prices,
             "nearby_price_candidates": nearby,
             "quantity_mentions": quantity,
             "unit_price_mentions": [
