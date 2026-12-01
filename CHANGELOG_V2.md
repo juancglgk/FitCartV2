@@ -18,3 +18,10 @@
 
 ## Nota de auditoría
 El registro `Café molido 500 g` tiene `precioSocio=3.20` y `precioPorKg=6.40`, que sí son matemáticamente coherentes (3.20 €/500 g = 6.40 €/kg). La observación anterior de que ese ejemplo debía ser 12.80 €/kg fue incorrecta. Los avisos del auditor se basan en comparar el €/kg indicado con el precio de envase y deben revisarse teniendo en cuenta promociones, multipacks y peso escurrido.
+
+
+## Paquete de validación Aldi
+- Añadido extractor conservador basado en texto y coordenadas (PyMuPDF), sin IA ni OCR.
+- Añadido workflow manual integrado para diagnóstico, extracción y tests.
+- El workflow de producción multi-supermercado y los archivos de interfaz se conservan sin cambios.
+- Los candidatos de Aldi no se publican automáticamente como ofertas activas.
