@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Conservative, text-first ALDI leaflet extractor (MVP).
+
+This first version deliberately produces reviewable candidates rather than
+pretending every price/product association is certain. It uses PDF text blocks
+and their coordinates; it does not call an AI service or OCR engine.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import fitz  # PyMuPDF
+
+# Physical PDF pages (1-based) selected for the first validation batch.
+DEFAULT_PAGES = [5, 8, 10, 12, 43]
+
+# Explicit non-food terms/brands seen on mixed pages. This list is intentionally
+# conservative and should be expanded only after checking the PDF.
+NON_FOOD_HINTS = {
+    "nivea", "papel de cocina", "mascarilla facial", "parche de ojos",
+    "set de maquillaje", "l'oréal", "paw patrol", "cosmética", "sartén",
+    "muñeca", "chaqueta", "juguete", "pijama", "calcetines",
+    "cápsulas de café",  # keep coffee capsules out of nutrition MVP for now
+}
+
+FOOD_HINTS = {
+    "queso", "sopa", "pollo", "cerdo", "vacuno", "pato", "pescado",
+    "salmón", "atún", "bacalao", "cigalas", "vieira", "coquinas",
+    "langostino", "gambón", "camarón", "nachos", "patatas", "burger",
+    "minipan", "knoppers", "tortitas", "bombones", "congeladas",
+    "mandarina", "zanahoria", "albóndigas", "chorizo", "vino", "embutidos",
+    "calabacín", "champiñones", "tomate", "pimiento", "patata", "naranja",
+    "manzana", "caqui", "granada", "pera", "mejillón", "codillo",
+    "mayonesa", "refresco", "turrón", "panettone", "frutas deshidratadas",
+    "marisco", "carne", "lomo", "redondo", "solomillo", "gildas",
+    "foie", "patés", "quesos", "vino tinto", "vino blanco",
+}
+QUANTITY_RE = re.compile(
+    r"\b\d+(?:[.,]\d+)?\s*(?:kg|g|gr|ml|cl|l|litros?)\b|"
+    r"\b\d+\s*[x×]\s*\d+",
+    re.IGNORECASE,
+)
+PRICE_RE = re.compile(r"(?<!\d)(\d{1,3}[.,]\d{2})(?!\d)")
+DISCOUNT_RE = re.compile(r"-(\d{1,2})\s*%", re.IGNORECASE)
+UNIT_PRICE_RE = re.compile(
+    r"(\d+[.,]\d{2})\s*€?\s*/\s*(kg|g|l|ml|unidad|cápsula|par|metro)",
+    re.IGNORECASE,
+)
+PROMO_RE = re.compile(
+    r"2ª\s*UD\.?\s*AL\s*-?\s*50\s*%|"
+    r"2ª\s*UD\.?\s*AL\s*-?\s*\d+\s*%|"
+    r"\d+\s*[xX]\s*\d+\s*€|PACK\s+DE\s+\d+",
+    re.IGNORECASE,
+)
+
+
+def clean_text(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def block_record(block: tuple) -> dict[str, Any]:
+    x0, y0, x1, y1, text = block[:5]
+    return {
+        "bbox": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+        "text": clean_text(text),
+    }
+
+
+def is_food_candidate(text: str) -> bool:
+    low = text.casefold()
+    if any(term in low for term in NON_FOOD_HINTS):
+        return False
+    has_food_hint = any(term in low for term in FOOD_HINTS)
+    has_quantity = bool(QUANTITY_RE.search(low))
+    has_unit_price = bool(UNIT_PRICE_RE.search(low))
+    return has_food_hint or (has_quantity and has_unit_price)
+
+
+def page_category(page_text: str) -> str | None:
+    low = page_text.casefold()
+    for term, category in [
+        ("fruta y verdura", "fruta_verdura"),
+        ("carnes", "carne"),
+        ("pescados", "pescado"),
+        ("vinos", "bebidas"),
+    ]:
+        if term in low:
+            return category
+    return None
+
+
+def price_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    found = []
+    for item in blocks:
+        text = item["text"]
+        # Exclude percentages and €/kg strings from candidate retail prices.
+        if "/" in text or "%" in text or "PVPR" in text.upper():
+            continue
+        vals = PRICE_RE.findall(text)
+        if vals:
+            found.append({**item, "prices": vals})
+    return found
+
+
+def distance_between(a: list[float], b: list[float]) -> float:
+    ax = (a[0] + a[2]) / 2
+    ay = (a[1] + a[3]) / 2
+    bx = (b[0] + b[2]) / 2
+    by = (b[1] + b[3]) / 2
+    # Slightly favour same-column proximity; normalized page coordinates.
+    return ((ax - bx) ** 2 + (1.35 * (ay - by)) ** 2) ** 0.5
+
+
+def extract_page(page: fitz.Page, page_number: int) -> list[dict[str, Any]]:
+    raw_blocks = [block_record(b) for b in page.get_text("blocks") if len(b) >= 5 and str(b[4]).strip()]
+    full_text = " ".join(b["text"] for b in raw_blocks)
+    prices = price_blocks(raw_blocks)
+    candidates = []
+
+    for block in raw_blocks:
+        text = block["text"]
+        if not is_food_candidate(text):
+            continue
+
+        # A text block may contain its own price; otherwise list nearby price
+        # blocks as candidates for human review, never silently assign one.
+        embedded_prices = PRICE_RE.findall(text)
+        nearby = sorted(
+            (
+                {
+                    "text": p["text"],
+                    "prices": p["prices"],
+                    "bbox": p["bbox"],
+                    "distance": round(distance_between(block["bbox"], p["bbox"]), 2),
+                }
+                for p in prices if p is not block
+            ),
+            key=lambda p: p["distance"],
+        )[:4]
+
+        discount = DISCOUNT_RE.findall(text)
+        unit_price = UNIT_PRICE_RE.findall(text)
+        promo = PROMO_RE.findall(text)
+        quantity = QUANTITY_RE.findall(text)
+
+        candidates.append({
+            "name_or_description": text,
+            "embedded_prices": embedded_prices,
+            "nearby_price_candidates": nearby,
+            "quantity_mentions": quantity,
+            "unit_price_mentions": [
+                {"value": value, "unit": unit}
+                for value, unit in unit_price
+            ],
+            "discount_percent_mentions": [int(v) for v in discount],
+            "promotion_mentions": promo,
+            "bbox": block["bbox"],
+            "source_page": page_number,
+            "review_status": "needs_visual_validation",
+        })
+
+    return candidates
+
+
+def extract_pdf(pdf_path: Path, pages: list[int]) -> dict[str, Any]:
+    doc = fitz.open(pdf_path)
+    output = {
+        "retailer": "ALDI",
+        "source_file": pdf_path.name,
+        "pages_requested": pages,
+        "pages_processed": [],
+        "ia_used": False,
+        "ocr_used": False,
+        "method": "PyMuPDF text blocks + coordinates",
+        "products": [],
+        "warnings": [
+            "MVP conservador: los precios cercanos son candidatos, no asociaciones confirmadas.",
+            "Revisar visualmente cada registro antes de importarlo a FitCart.",
+        ],
+    }
+    for page_number in pages:
+        if page_number < 1 or page_number > len(doc):
+            output["warnings"].append(f"Página fuera de rango: {page_number}")
+            continue
+        page = doc[page_number - 1]
+        candidates = extract_page(page, page_number)
+        output["pages_processed"].append({
+            "page": page_number,
+            "candidate_count": len(candidates),
+            "page_text_chars": len(page.get_text("text").strip()),
+        })
+        output["products"].extend(candidates)
+
+    return output
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pdf", required=True, type=Path, help="Ruta al folleto PDF")
+    parser.add_argument("--out", default=Path("aldi_candidates.json"), type=Path)
+    parser.add_argument(
+        "--pages", default=",".join(map(str, DEFAULT_PAGES)),
+        help="Páginas físicas separadas por comas, numeración desde 1",
+    )
+    args = parser.parse_args()
+    pages = [int(x.strip()) for x in args.pages.split(",") if x.strip()]
+    result = extract_pdf(args.pdf, pages)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps({
+        "result": "OK",
+        "output": str(args.out),
+        "pages_processed": result["pages_processed"],
+        "candidate_products": len(result["products"]),
+        "ia_used": False,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

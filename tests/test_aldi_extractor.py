@@ -1,0 +1,51 @@
+import unittest
+import fitz
+
+from aldi_extractor import extract_page
+
+
+class TestAldiExtractor(unittest.TestCase):
+    def make_page(self, text):
+        doc = fitz.open()
+        page = doc.new_page(width=481.89, height=841.89)
+        page.insert_textbox(fitz.Rect(25, 100, 230, 250), text, fontsize=11)
+        return doc, page
+
+    def test_detects_food_product_with_quantity_and_unit_price(self):
+        doc, page = self.make_page(
+            "SPECIAL\nCigalas enteras\n400 g (16.23 €/kg)"
+        )
+        try:
+            result = extract_page(page, 12)
+            self.assertTrue(any("Cigalas enteras" in x["name_or_description"] for x in result))
+        finally:
+            doc.close()
+
+    def test_detects_food_product_name_without_quantity(self):
+        doc, page = self.make_page("Calabacín\nOrigen: España\nA granel")
+        try:
+            result = extract_page(page, 5)
+            self.assertTrue(any("Calabacín" in x["name_or_description"] for x in result))
+        finally:
+            doc.close()
+
+    def test_excludes_non_food_personal_care(self):
+        doc, page = self.make_page("NIVEA\nCrema hidratante\n150 ml")
+        try:
+            result = extract_page(page, 9)
+            self.assertEqual(result, [])
+        finally:
+            doc.close()
+
+    def test_candidate_is_marked_for_visual_validation(self):
+        doc, page = self.make_page("Redondo de pollo\n600 g (9.48 €/kg)")
+        try:
+            result = extract_page(page, 10)
+            self.assertEqual(result[0]["review_status"], "needs_visual_validation")
+            self.assertIn("bbox", result[0])
+        finally:
+            doc.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
