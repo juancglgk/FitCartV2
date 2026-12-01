@@ -37,6 +37,22 @@ class TestAldiExtractor(unittest.TestCase):
         finally:
             doc.close()
 
+    def test_excludes_section_heading(self):
+        doc, page = self.make_page("Carnes")
+        try:
+            self.assertEqual(extract_page(page, 10), [])
+        finally:
+            doc.close()
+
+    def test_separates_retail_price_from_unit_price(self):
+        doc, page = self.make_page("Champiñones\n300 g (3.63 /kg)\n1.09")
+        try:
+            result = extract_page(page, 5)
+            self.assertEqual(len(result), 1)
+            self.assertEqual(result[0]["retail_price_candidates"], ["1.09"])
+        finally:
+            doc.close()
+
     def test_candidate_is_marked_for_visual_validation(self):
         doc, page = self.make_page("Redondo de pollo\n600 g (9.48 €/kg)")
         try:
