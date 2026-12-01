@@ -1,0 +1,26 @@
+
+      - name: Ejecutar diagnóstico Aldi sin IA
+        id: diagnosis
+        env:
+          PYTHONUNBUFFERED: "1"
+          ALDI_URL: ${{ inputs.url }}
+          ALDI_REGION: ${{ inputs.region }}
+        run: |
+          set +e
+
+          python -u diagnostico_aldi.py \
+            --url "$ALDI_URL" \
+            --region "$ALDI_REGION" \
+            --out diagnosticos/aldi
+
+          RESULT=$?
+          echo "exit_code=$RESULT" >> "$GITHUB_OUTPUT"
+
+          if [ "$RESULT" -eq 0 ]; then
+            echo "PDF descargado correctamente."
+          elif [ "$RESULT" -eq 2 ]; then
+            echo "No se ha detectado el PDF. Se conservará el informe."
+          else
+            echo "Error inesperado: $RESULT"
+            exit "$RESULT"
+          fi
