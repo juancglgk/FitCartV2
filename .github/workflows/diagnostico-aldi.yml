@@ -48,6 +48,30 @@ jobs:
             exit "$RESULT"
           fi
 
+      - name: Extraer productos de Aldi
+        if: steps.aldi.outputs.exit_code == '0' || steps.aldi.outputs.exit_code == '2'
+        run: |
+          PDF_PATH="$(find diagnosticos/aldi -type f -name '*.pdf' | head -n 1)"
+
+          if [ -z "$PDF_PATH" ]; then
+            echo "No se ha encontrado el PDF descargado."
+            exit 1
+          fi
+
+          python -u aldi_extractor.py \
+            --pdf "$PDF_PATH" \
+            --out "diagnosticos/aldi/aldi_candidates.json" \
+            --pages "5,8,10,12,43"
+
+      - name: Guardar resultados de extracción
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultados-extraccion-aldi
+          path: diagnosticos/aldi/aldi_candidates.json
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Guardar resultados
         if: always()
         uses: actions/upload-artifact@v4
