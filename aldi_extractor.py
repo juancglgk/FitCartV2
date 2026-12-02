@@ -13,10 +13,13 @@ import re
 from pathlib import Path
 from typing import Any
 
-import fitz  # PyMuPDF
+try:
+    import pymupdf as fitz  # PyMuPDF >= 1.24.3
+except ImportError:  # versiones antiguas
+    import fitz
 
-# Physical PDF pages (1-based) selected for the first validation batch.
-DEFAULT_PAGES = [5, 8, 10, 12, 43]
+# Por defecto se procesan TODAS las páginas; usa --pages 5,8,10 o 3-9 para limitar.
+DEFAULT_PAGES = "all"
 
 # Explicit non-food terms/brands seen on mixed pages. This list is intentionally
 # conservative and should be expanded only after checking the PDF.
@@ -52,8 +55,10 @@ UNIT_PRICE_RE = re.compile(
 )
 SECTION_ONLY = {
     "carnes", "pescados", "embutidos", "quesos semicurados",
-    "fruta y verdura", "vinos", "lun. 30/11 – dom. 6/12",
+    "fruta y verdura", "vinos",
 }
+# Cabecera de vigencia, p. ej. "lun. 30/11 – dom. 6/12" (vale para cualquier semana)
+VIGENCIA_RE = re.compile(r"^(lun|mar|mi[eé]|jue|vie|s[aá]b|dom)\.?\s+\d{1,2}/\d{1,2}", re.IGNORECASE)
 PROMO_RE = re.compile(
     r"2ª\s*UD\.?\s*AL\s*-?\s*50\s*%|"
     r"2ª\s*UD\.?\s*AL\s*-?\s*\d+\s*%|"
@@ -76,7 +81,7 @@ def block_record(block: tuple) -> dict[str, Any]:
 
 def is_food_candidate(text: str) -> bool:
     low = clean_text(text).casefold().strip("® ")
-    if low in SECTION_ONLY or low.startswith("lun. "):
+    if low in SECTION_ONLY or VIGENCIA_RE.match(low):
         return False
     if any(term in low for term in NON_FOOD_HINTS):
         return False
@@ -212,8 +217,28 @@ def extract_page(page: fitz.Page, page_number: int) -> list[dict[str, Any]]:
     return candidates
 
 
-def extract_pdf(pdf_path: Path, pages: list[int]) -> dict[str, Any]:
+def parse_pages(spec: str, total: int) -> list[int]:
+    """'all' | '5,8,10' | '3-9' | '1-4,12' -> lista de páginas (desde 1) dentro del rango del PDF."""
+    spec = (spec or "all").strip().lower()
+    if spec in ("all", "todas", ""):
+        return list(range(1, total + 1))
+    pages: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            pages.extend(range(int(a), int(b) + 1))
+        else:
+            pages.append(int(part))
+    return pages
+
+
+def extract_pdf(pdf_path: Path, pages: list[int] | None = None) -> dict[str, Any]:
     doc = fitz.open(pdf_path)
+    if pages is None:
+        pages = parse_pages("all", len(doc))
     output = {
         "retailer": "ALDI",
         "source_file": pdf_path.name,
@@ -249,11 +274,12 @@ def main() -> int:
     parser.add_argument("--pdf", required=True, type=Path, help="Ruta al folleto PDF")
     parser.add_argument("--out", default=Path("aldi_candidates.json"), type=Path)
     parser.add_argument(
-        "--pages", default=",".join(map(str, DEFAULT_PAGES)),
-        help="Páginas físicas separadas por comas, numeración desde 1",
+        "--pages", default=DEFAULT_PAGES,
+        help="'all' (por defecto), lista '5,8,10' o rangos '3-9'; numeración desde 1",
     )
     args = parser.parse_args()
-    pages = [int(x.strip()) for x in args.pages.split(",") if x.strip()]
+    with fitz.open(args.pdf) as _doc:
+        pages = parse_pages(args.pages, len(_doc))
     result = extract_pdf(args.pdf, pages)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

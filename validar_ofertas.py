@@ -12,7 +12,7 @@ def grams(name):
 
 def main():
     data = json.loads(FILE.read_text(encoding='utf-8'))
-    errors, warnings = [], []
+    errors, warnings, sin_fecha = [], [], []
     ids = [x.get('id') for x in data]
     if len(ids) != len(set(ids)): errors.append('Hay IDs duplicados.')
     for i, o in enumerate(data, 1):
@@ -23,14 +23,22 @@ def main():
             warnings.append(f'{name}: precioSocio ({ps}) superior al precio ({p}).')
         if isinstance(dto,(int,float)) and not 0 <= dto <= 90: warnings.append(f'{name}: descuentoPct sospechoso ({dto}).')
         g = grams(name)
-        if g and g > 0 and isinstance(ps,(int,float)) and isinstance(ppk,(int,float)) and ppk > 0:
-            esperado = ps * 1000 / g
-            rel = abs(esperado - ppk) / max(esperado, 0.01)
-            if rel > 0.25: warnings.append(f'{name}: €/kg indicado {ppk:.2f}, calculado {esperado:.2f} (diferencia {rel:.0%}).')
+        if g and g > 0 and isinstance(ppk,(int,float)) and ppk > 0:
+            # El €/kg del folleto puede referirse al precio rebajado o al anterior (tachado): se aceptan ambos.
+            candidatos = [x for x in (ps, p, o.get('precioAnterior')) if isinstance(x,(int,float)) and x > 0]
+            if candidatos:
+                mejor = min(abs(c * 1000 / g - ppk) / max(c * 1000 / g, 0.01) for c in candidatos)
+                if mejor > 0.25:
+                    esperado = ps * 1000 / g
+                    warnings.append(f'{name}: €/kg indicado {ppk:.2f}, calculado {esperado:.2f} (diferencia {mejor:.0%}).')
+                if isinstance(ps,(int,float)) and abs(ps - ppk) / ppk < 0.03 and not 900 <= g <= 1100:
+                    errors.append(f'{name}: el precio ({ps}) coincide con el €/kg ({ppk}) pero el envase pesa {g:.0f} g: probable confusión.')
         if not o.get('fechaFin'):
-            warnings.append(f'{name}: fechaFin no estructurada; revisar validez: {o.get("validez")}')
+            sin_fecha.append(name)
         if o.get('origenDato') == 'historico_reutilizado':
             warnings.append(f'{name}: oferta recuperada del histórico, no verificada en esta ejecución.')
+    if sin_fecha:
+        warnings.append(f'{len(sin_fecha)} ofertas sin fechaFin estructurada (se usa el texto de validez). Ej.: {sin_fecha[0]}')
     print(f'Ofertas analizadas: {len(data)}\nErrores: {len(errors)}\nAvisos: {len(warnings)}')
     for x in errors: print('ERROR:', x)
     for x in warnings: print('AVISO:', x)

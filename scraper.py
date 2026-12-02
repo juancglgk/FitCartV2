@@ -24,14 +24,8 @@ from dotenv import load_dotenv
 
 load_dotenv()  # carga .env local sin sobrescribir variables ya definidas
 from curl_cffi import requests as cffi_requests
-from groq import Groq, RateLimitError
 
-# Gemini es el proveedor preferido en V2. La importación se mantiene opcional
-# para que el diagnóstico de Aldi pueda ejecutarse sin instalar ni usar IA.
-try:
-    from google import genai
-except Exception:
-    genai = None
+import llm
 from PIL import Image
 
 try:
@@ -42,9 +36,6 @@ except Exception:
 
 
 # Configuración (sobrescribible con variables de entorno en GitHub Actions)
-AI_PROVIDER = os.environ.get("AI_PROVIDER", "gemini").strip().lower()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-MODELO_PREFERIDO = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
 PAUSA_ENTRE_PAGINAS_SEG = float(os.environ.get("PAUSA_PAGINAS_SEG", "4.0"))
 URL_TIENDA_DIA = os.environ.get(
     "URL_TIENDA_DIA",
@@ -53,24 +44,6 @@ URL_TIENDA_DIA = os.environ.get(
 MAX_FOLLETOS_POR_SUPER = int(os.environ.get("MAX_FOLLETOS_POR_SUPER", "3"))
 MAX_PAGINAS_POR_FOLLETO = int(os.environ.get("MAX_PAGINAS_POR_FOLLETO", "100"))
 HOY_ISO = date.today().isoformat()
-
-# Modelos pequeños (8B/"instant") se equivocan mucho con precios: se excluyen salvo que se pida lo contrario
-# (variable GROQ_MODELS_EXCLUIR="" para no excluir ninguno).
-MODELOS_EXCLUIDOS = tuple(
-    x.strip().lower() for x in os.environ.get("GROQ_MODELS_EXCLUIR", "8b,instant").split(",") if x.strip()
-)
-
-MODELOS_TPD_AGOTADOS = set()
-MODELOS_NO_SOPORTADOS = set()
-
-MODELOS_FALLBACK_GROQ = [
-    "llama-3.3-70b-versatile",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-    "openai/gpt-oss-20b",
-    "openai/gpt-oss-120b",
-    "qwen/qwen3-32b",
-]
-
 
 MESES_ES = {
     "ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6,
@@ -266,7 +239,7 @@ def extraer_texto_pagina(page: pymupdf.Page) -> tuple[str, str]:
 
 
 def pagina_parece_alimentacion(txt: str) -> bool:
-    """Filtra páginas sin precios o puramente de bazar/herramientas antes de gastar cuota Groq."""
+    """Filtra páginas sin precios o puramente de bazar/herramientas antes de gastar cuota de IA."""
     if len(txt.strip()) < 35:
         return False
     if contar_precios_en_texto(txt) == 0:
@@ -358,7 +331,7 @@ def validar_y_calcular_descuento(
         factor_kg = gramos / 1000.0
 
         # Caso 1 (Lidl Butifarra 700g): p_final tomó el valor de €/kg (p_kg) en vez del precio del envase
-        if p_kg > 0 and abs(p_final - p_kg) <= 0.08:
+        if p_kg > 0 and abs(p_final - p_kg) <= max(0.08, 0.03 * p_kg):
             p_final = round(p_kg * factor_kg, 2)
             if p_ref > p_final:
                 p_ref = round(p_ref * factor_kg, 2)
@@ -445,53 +418,6 @@ def extraer_json_robusto(texto: str) -> dict:
     return {"ofertas": []}
 
 
-def parsear_espera_rate_limit(err_msg: str, intento: int) -> float:
-    m = re.search(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)", err_msg.lower())
-    if m:
-        val = float(m.group(1))
-        unit = m.group(2)
-        secs = val / 1000.0 if unit == "ms" else (val * 60.0 if unit == "m" else val)
-        return min(35.0, max(1.5, secs + 0.5))
-    return min(25.0, 3.0 * (intento + 1))
-
-
-def obtener_lista_modelos_groq(client: Groq, preferido: str) -> list:
-    excluidos = (
-        "whisper", "guard", "safeguard", "prompt-guard", "tts",
-        "orpheus", "playai", "allam", "embed", "audio",
-    )
-    orden_deseado = [preferido] + MODELOS_FALLBACK_GROQ
-    try:
-        disponibles = [
-            m.id
-            for m in client.models.list().data
-            if not any(x in m.id.lower() for x in excluidos)
-            and not any(x in m.id.lower() for x in MODELOS_EXCLUIDOS)
-            and m.id not in MODELOS_TPD_AGOTADOS
-            and m.id not in MODELOS_NO_SOPORTADOS
-        ]
-    except Exception as e:
-        print(f"⚠️ No se pudo listar modelos Groq ({e}); usando lista por defecto.", flush=True)
-        disponibles = [
-            m for m in MODELOS_FALLBACK_GROQ
-            if not any(x in m.lower() for x in MODELOS_EXCLUIDOS)
-            and m not in MODELOS_TPD_AGOTADOS and m not in MODELOS_NO_SOPORTADOS
-        ]
-
-    seleccion = []
-    for pref in orden_deseado:
-        if not pref or pref in MODELOS_TPD_AGOTADOS or pref in MODELOS_NO_SOPORTADOS:
-            continue
-        for m in disponibles:
-            if pref.lower() == m.lower() and m not in seleccion:
-                seleccion.append(m)
-    for m in disponibles:
-        if m not in seleccion:
-            seleccion.append(m)
-
-    return seleccion[:10]
-
-
 def ordenar_ofertas(ofertas: list) -> list:
     return sorted(
         ofertas,
@@ -519,47 +445,16 @@ def deduplicar_ofertas(ofertas: list) -> list:
     return ordenar_ofertas(list(mapa.values()))
 
 
-def llamar_gemini_extraccion(api_key: str, prompt: str) -> str:
-    """Extrae JSON con Gemini. Una llamada por lote; sin rotación opaca de modelos."""
-    if genai is None:
-        raise RuntimeError("Falta google-genai. Instala con: pip install google-genai")
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config={
-            "temperature": 0.05,
-            "response_mime_type": "application/json",
-        },
-    )
-    return response.text or ""
+# --- Capa de IA (ver llm.py) y caché ---------------------------------------------------------
+_CADENA: "llm.Cadena | None" = None
+_CACHE = llm.CacheLLM(ruta=os.environ.get("CACHE_LLM_RUTA", "cache_llm.json"), activa=os.environ.get("CACHE_LLM", "1") != "0")
 
 
-def llamar_groq_extraccion(client: Groq, modelo: str, prompt: str) -> str:
-    kwargs = dict(
-        model=modelo,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.05,
-        max_tokens=8192,
-    )
-    es_razonador = any(k in modelo.lower() for k in ("gpt-oss", "qwen3", "deepseek-r1"))
-    extra = {"response_format": {"type": "json_object"}}
-    if es_razonador:
-        extra["reasoning_effort"] = "low"
-
-    try:
-        return client.chat.completions.create(**kwargs, **extra).choices[0].message.content or ""
-    except RateLimitError:
-        raise
-    except Exception:
-        try:
-            return client.chat.completions.create(
-                **kwargs, response_format={"type": "json_object"}
-            ).choices[0].message.content or ""
-        except RateLimitError:
-            raise
-        except Exception:
-            return client.chat.completions.create(**kwargs).choices[0].message.content or ""
+def obtener_cadena() -> "llm.Cadena":
+    global _CADENA
+    if _CADENA is None:
+        _CADENA = llm.crear_cadena_desde_entorno(lambda m: print(m, flush=True))
+    return _CADENA
 
 
 def extraer_paginas_pdf(doc: pymupdf.Document, max_paginas: int = MAX_PAGINAS_POR_FOLLETO):
@@ -575,59 +470,41 @@ def extraer_paginas_pdf(doc: pymupdf.Document, max_paginas: int = MAX_PAGINAS_PO
     return paginas, saltadas, total
 
 
-def procesar_pdf_con_groq(
+def procesar_pdf_con_ia(
     doc: pymupdf.Document,
     supermercado: str,
-    api_key: str,
     folleto_nombre: str = "Folleto semanal",
     validez_defecto: str = "Consulta vigencia en folleto",
     max_paginas: int = MAX_PAGINAS_POR_FOLLETO,
 ) -> list:
     print(f"[{supermercado}] '{folleto_nombre}' ({len(doc)} págs) -> analizando hasta {min(max_paginas, len(doc))} págs...", flush=True)
     paginas, saltadas, total = extraer_paginas_pdf(doc, max_paginas)
-    return procesar_paginas_con_groq(paginas, saltadas, total, supermercado, api_key, folleto_nombre, validez_defecto)
+    return procesar_paginas_con_ia(paginas, saltadas, total, supermercado, folleto_nombre, validez_defecto)
 
 
-def procesar_paginas_con_groq(
+def procesar_paginas_con_ia(
     paginas_validas: list,
     saltadas: int,
     total_pags: int,
     supermercado: str,
-    api_key: str,
     folleto_nombre: str = "Folleto semanal",
     validez_defecto: str = "Consulta vigencia en folleto",
 ) -> list:
-    """Núcleo común: recibe páginas ya extraídas (de PDF o de web) y las estructura con Groq."""
-    if AI_PROVIDER == "gemini":
-        if genai is None:
-            raise RuntimeError("AI_PROVIDER=gemini pero falta google-genai. Ejecuta pip install -r requirements.txt")
-        client = None
-        modelos_activos = [GEMINI_MODEL]
-        print(f"   🤖 Proveedor: Gemini | modelo: {GEMINI_MODEL}", flush=True)
-    elif AI_PROVIDER == "groq":
-        client = Groq(api_key=api_key, timeout=40.0, max_retries=0)
-        modelos_activos = obtener_lista_modelos_groq(client, MODELO_PREFERIDO)
-        print(f"   🤖 Modelos Groq en rotación: {modelos_activos}", flush=True)
-    else:
-        raise ValueError(f"AI_PROVIDER no reconocido: {AI_PROVIDER}. Usa gemini o groq.")
-
-    if not modelos_activos:
-        print("   ⛔ No hay modelos disponibles para el proveedor configurado.", flush=True)
+    """Núcleo común: recibe páginas ya extraídas (de PDF o de web) y las estructura con IA."""
+    cadena = obtener_cadena()
+    if not cadena.activa:
+        print("   ⛔ No hay ningún proveedor de IA disponible (revisa GEMINI_API_KEY / GROQ_API_KEY).", flush=True)
         return []
+    print(f"   🤖 Cadena de IA: {cadena.descripcion()}", flush=True)
 
     nombre_socio = {"Lidl": "Lidl Plus", "DIA": "Club DIA"}.get(supermercado, "precio normal (sin club)")
     resultados = []
 
     print(f"   📄 Páginas con productos/precios detectadas: {len(paginas_validas)}/{total_pags} ({saltadas} saltadas).", flush=True)
 
-    turno_modelo = 0
     for idx_lote in range(0, len(paginas_validas), 2):
-        modelos_activos = [
-            m for m in modelos_activos
-            if m not in MODELOS_TPD_AGOTADOS and m not in MODELOS_NO_SOPORTADOS
-        ]
-        if not modelos_activos:
-            print("   ⛔ Todos los modelos Groq agotaron cuota diaria o no están disponibles. Deteniendo este folleto.", flush=True)
+        if not cadena.activa:
+            print("   ⛔ Ningún proveedor de IA con cuota disponible. Deteniendo este folleto.", flush=True)
             break
 
         lote = paginas_validas[idx_lote : idx_lote + 2]
@@ -651,51 +528,20 @@ JSON exacto:
 {{"ofertas":[{{"producto":"Nombre marca peso","precio":4.49,"precioSocio":3.59,"precioAnterior":4.49,"precioPorKg":5.13,"descuentoExplicito":20,"unidad":"ud","tag":"proteina","validez":"{validez_defecto}"}}]}}
 
 {bloque_texto}"""
-        res = ""
-        modelo_usado = ""
-        max_intentos = 1 if AI_PROVIDER == "gemini" else max(6, len(modelos_activos) * 2)
-
-        for intento in range(max_intentos):
-            modelos_activos = [
-                m for m in modelos_activos
-                if m not in MODELOS_TPD_AGOTADOS and m not in MODELOS_NO_SOPORTADOS
-            ]
-            if not modelos_activos:
-                break
-            modelo_actual = modelos_activos[(turno_modelo + intento) % len(modelos_activos)]
+        clave = llm.CacheLLM.clave(prompt)
+        en_cache = _CACHE.obtener(clave)
+        if en_cache:
+            res, modelo_cache = en_cache
+            modelo_usado = f"{modelo_cache} (caché)"
+            print(f"   [{supermercado} | {folleto_nombre[:18]}] Pág {etiqueta_pags}/{total_pags} -> caché", flush=True)
+        else:
+            print(f"   [{supermercado} | {folleto_nombre[:18]}] Pág {etiqueta_pags}/{total_pags}...", flush=True)
             try:
-                print(f"   [{supermercado} | {folleto_nombre[:18]}] Pág {etiqueta_pags}/{total_pags} ({modelo_actual})...", flush=True)
-                if AI_PROVIDER == "gemini":
-                    res = llamar_gemini_extraccion(api_key, prompt)
-                else:
-                    res = llamar_groq_extraccion(client, modelo_actual, prompt)
-                modelo_usado = f"Gemini:{modelo_actual}" if AI_PROVIDER == "gemini" else modelo_actual
-                turno_modelo = (turno_modelo + intento + 1) % len(modelos_activos)
+                res, modelo_usado = cadena.generar(prompt)
+            except llm.SinProveedores:
+                print("   ⛔ Sin proveedores de IA con cuota. Deteniendo este folleto.", flush=True)
                 break
-
-            except RateLimitError as rl_err:
-                msg_err = str(rl_err)
-                low_err = msg_err.lower()
-                if "tokens per day" in low_err or "tpd" in low_err:
-                    print(f"   🔄 Cuota diaria (TPD) agotada en {modelo_actual}. Retirándolo.", flush=True)
-                    MODELOS_TPD_AGOTADOS.add(modelo_actual)
-                    modelos_activos = [m for m in modelos_activos if m != modelo_actual]
-                    time.sleep(1.5)
-                else:
-                    espera = parsear_espera_rate_limit(msg_err, intento)
-                    print(f"   ⏳ RateLimit en {modelo_actual}. Rotando tras {espera:.1f}s...", flush=True)
-                    time.sleep(espera)
-
-            except Exception as exc:
-                err_txt = str(exc)
-                low_exc = err_txt.lower()
-                if any(k in low_exc for k in ["model_not_found", "does not exist", "decommissioned", "404"]):
-                    print(f"   🚫 Modelo {modelo_actual} no disponible ({exc}). Marcándolo para omitir.", flush=True)
-                    MODELOS_NO_SOPORTADOS.add(modelo_actual)
-                    modelos_activos = [m for m in modelos_activos if m != modelo_actual]
-                else:
-                    print(f"   ⚠️ Error Groq en pág {etiqueta_pags} ({modelo_actual}): {exc}", flush=True)
-                    time.sleep(2.5)
+            _CACHE.guardar_entrada(clave, res, modelo_usado)
 
         datos = extraer_json_robusto(res)
         items_crudos = datos.get("ofertas", [])
@@ -1054,6 +900,7 @@ ALDI_REGION = os.environ.get("ALDI_REGION", "Península")
 ALDI_MAX_PAGINAS = int(os.environ.get("ALDI_MAX_PAGINAS", "40"))
 ALDI_MAX_SEG = int(os.environ.get("ALDI_MAX_SEG", "900"))
 DEBUG_ALDI: list = []
+DIR_DIAG_ALDI = os.environ.get("DIR_DIAG_ALDI", "diagnosticos/aldi")
 
 
 def urls_folleto_aldi(hoy: date | None = None) -> list:
@@ -1131,12 +978,62 @@ async def _texto_pagina_aldi(page) -> tuple:
         return txt, "dom"
 
 
+async def _descargar_pdf_aldi(page, context, info: dict):
+    """Busca el control 'Descargar' del visor de ALDI por varias vías y devuelve los bytes del PDF (o None)."""
+    candidatos = [
+        ("enlace_descargar", page.get_by_role("link", name=re.compile("descargar", re.I))),
+        ("boton_descargar", page.get_by_role("button", name=re.compile("descargar", re.I))),
+        ("a_download", page.locator("a[download]")),
+        ("a_pdf", page.locator("a[href*='.pdf' i]")),
+        ("aria_descargar", page.locator("[aria-label*='escarg' i], [title*='escarg' i]")),
+    ]
+    info["candidatos_descarga"] = {}
+    for nombre, loc in candidatos:
+        try:
+            n = await loc.count()
+        except Exception:
+            n = 0
+        info["candidatos_descarga"][nombre] = n
+        for i in range(min(n, 3)):
+            el = loc.nth(i)
+            # a) enlace directo a un PDF
+            try:
+                href = await el.get_attribute("href")
+            except Exception:
+                href = None
+            if href and not href.startswith(("javascript:", "#", "mailto:")):
+                try:
+                    r = await context.request.get(urljoin(page.url, href), timeout=60000)
+                    cuerpo = await r.body()
+                    if r.ok and cuerpo[:4] == b"%PDF":
+                        info["descarga"] = f"href:{nombre}"
+                        return cuerpo
+                except Exception:
+                    pass
+            # b) clic y espera de descarga
+            try:
+                if not await el.is_visible(timeout=800):
+                    continue
+                async with page.expect_download(timeout=25000) as di:
+                    await el.click(timeout=4000)
+                d = await di.value
+                ruta = await d.path()
+                contenido = open(ruta, "rb").read() if ruta else b""
+                if contenido[:4] == b"%PDF":
+                    info["descarga"] = f"click:{nombre}"
+                    return contenido
+            except Exception as exc:
+                info.setdefault("errores_descarga", []).append(f"{nombre}[{i}]: {str(exc)[:100]}")
+    return None
+
+
 async def _extraer_folleto_aldi(context, url: str, t0: float):
     info = {"url": url, "status": None, "title": None, "pdf": 0, "json": 0, "paginas": 0}
     DEBUG_ALDI.append(info)
     page = await context.new_page()
     respuestas = []
-    page.on("response", lambda r: respuestas.append(r))
+    manejador = lambda r: respuestas.append(r)  # noqa: E731
+    context.on("response", manejador)
     try:
         resp = await page.goto(url, wait_until="domcontentloaded", timeout=40000)
         info["status"] = resp.status if resp else None
@@ -1153,30 +1050,20 @@ async def _extraer_folleto_aldi(context, url: str, t0: float):
         validez = validez_aldi_desde_url(url)
         titulo = (info["title"] or "Folleto semanal ALDI").split(" - ")[0][:60]
 
-        # 1) PDF: primero interceptamos respuestas y después probamos el botón oficial Descargar.
-        # Esto permite usar el PDF original aunque el visor no exponga el archivo en la URL inicial.
+        # Instantánea del HTML para poder diagnosticar si ALDI cambia el visor (se sube como artefacto)
         try:
-            candidatos = [
-                page.get_by_role("link", name=re.compile("descargar", re.I)).first,
-                page.get_by_role("button", name=re.compile("descargar", re.I)).first,
-            ]
-            for candidato in candidatos:
-                if await candidato.count() and await candidato.is_visible(timeout=1000):
-                    try:
-                        async with page.expect_download(timeout=9000) as descarga_info:
-                            await candidato.click(timeout=3000)
-                        descarga = await descarga_info.value
-                        ruta = await descarga.path()
-                        if ruta:
-                            contenido = open(ruta, "rb").read()
-                            if contenido.startswith(b"%PDF"):
-                                info["pdf"] += 1
-                                info["descarga_boton"] = descarga.suggested_filename
-                                return {"titulo": titulo, "validez": validez, "pdf": contenido, "textos": []}
-                    except Exception:
-                        continue
-        except Exception as exc:
-            info["error_descarga_boton"] = str(exc)[:180]
+            os.makedirs(DIR_DIAG_ALDI, exist_ok=True)
+            nombre_html = re.sub(r"[^a-z0-9]+", "_", url.lower().split("//")[-1])[:60] + ".html"
+            with open(os.path.join(DIR_DIAG_ALDI, nombre_html), "w", encoding="utf-8") as fh:
+                fh.write((await page.content())[:400_000])
+        except Exception:
+            pass
+
+        # 1) PDF oficial: botón/enlace "Descargar" y, si no, respuestas PDF interceptadas.
+        pdf_bytes = await _descargar_pdf_aldi(page, context, info)
+        if pdf_bytes:
+            info["pdf"] += 1
+            return {"titulo": titulo, "validez": validez, "pdf": pdf_bytes, "textos": []}
 
         for r in respuestas:
             try:
@@ -1237,6 +1124,10 @@ async def _extraer_folleto_aldi(context, url: str, t0: float):
         print(f"   [ALDI] Error en {url}: {e}", flush=True)
         return None
     finally:
+        try:
+            context.remove_listener("response", manejador)
+        except Exception:
+            pass
         await page.close()
 
 
@@ -1311,18 +1202,18 @@ def reutilizar_previas(actuales: list, previas: list) -> list:
     return reutilizadas
 
 
-def procesar_folletos(folletos: list, supermercado: str, api_key: str) -> list:
+def procesar_folletos(folletos: list, supermercado: str) -> list:
     """Procesa folletos que pueden venir como PDF (bytes) o como páginas de texto."""
     resultado = []
     for f in folletos:
         if f.get("pdf"):
             doc = pymupdf.open(stream=f["pdf"], filetype="pdf")
-            resultado.extend(procesar_pdf_con_groq(doc, supermercado, api_key, folleto_nombre=f["titulo"], validez_defecto=f["validez"]))
+            resultado.extend(procesar_pdf_con_ia(doc, supermercado, folleto_nombre=f["titulo"], validez_defecto=f["validez"]))
         else:
             paginas = [(n, t[:6000], fu) for n, t, fu in f["textos"] if pagina_parece_alimentacion(t)]
             total = len(f["textos"])
             print(f"[{supermercado}] '{f['titulo']}' ({total} bloques de texto) -> {len(paginas)} con precios.", flush=True)
-            resultado.extend(procesar_paginas_con_groq(paginas, total - len(paginas), total, supermercado, api_key, f["titulo"], f["validez"]))
+            resultado.extend(procesar_paginas_con_ia(paginas, total - len(paginas), total, supermercado, f["titulo"], f["validez"]))
     return resultado
 
 
@@ -1330,16 +1221,13 @@ def main():
     sys.stdout.reconfigure(line_buffering=True)
     print("🚀 Iniciando FitCart Scraper (DIA + Lidl + ALDI)...", flush=True)
     t0 = time.time()
-    if AI_PROVIDER == "gemini":
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not api_key:
-            raise RuntimeError("Falta GEMINI_API_KEY. Configúrala como variable de entorno.")
-    elif AI_PROVIDER == "groq":
-        api_key = os.environ.get("GROQ_API_KEY", "").strip()
-        if not api_key:
-            raise RuntimeError("Falta GROQ_API_KEY. Configúrala como variable de entorno.")
-    else:
-        raise ValueError("AI_PROVIDER debe ser gemini o groq.")
+    cadena = obtener_cadena()
+    if not cadena.activa:
+        raise RuntimeError(
+            "No hay ningún proveedor de IA configurado. Define GEMINI_API_KEY y/o GROQ_API_KEY "
+            "(o OPENAI_COMPAT_*). Mira .env.example."
+        )
+    print(f"🤖 Cadena de IA: {cadena.descripcion()} | caché: {'on' if _CACHE.activa else 'off'}", flush=True)
 
     previas = cargar_ofertas_previas()
     todas_ofertas = []
@@ -1350,6 +1238,7 @@ def main():
         asignar_ids(dedup)
         if not dedup:
             return None
+        _CACHE.volcar()
         tmp = "ofertas.json.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(dedup, f, ensure_ascii=False, indent=2)
@@ -1366,7 +1255,7 @@ def main():
             folletos_dia = asyncio.run(obtener_folletos_dia_playwright(URL_TIENDA_DIA))
         folletos_dia = deduplicar_pdfs(folletos_dia)
         print(f"[DIA] Total folletos únicos activos descargados: {len(folletos_dia)}", flush=True)
-        todas_ofertas.extend(procesar_folletos([{"titulo": t, "validez": v, "pdf": b, "textos": []} for t, v, b in folletos_dia], "DIA", api_key))
+        todas_ofertas.extend(procesar_folletos([{"titulo": t, "validez": v, "pdf": b, "textos": []} for t, v, b in folletos_dia], "DIA"))
         guardar_progreso(todas_ofertas, parcial=True)
     except Exception as e:
         print(f"⚠️ Error extrayendo DIA: {e}", flush=True)
@@ -1375,7 +1264,7 @@ def main():
     try:
         folletos_lidl = deduplicar_pdfs(obtener_folletos_lidl_es())
         print(f"[Lidl] Total folletos únicos activos descargados: {len(folletos_lidl)}", flush=True)
-        todas_ofertas.extend(procesar_folletos([{"titulo": t, "validez": v, "pdf": b, "textos": []} for t, v, b in folletos_lidl], "Lidl", api_key))
+        todas_ofertas.extend(procesar_folletos([{"titulo": t, "validez": v, "pdf": b, "textos": []} for t, v, b in folletos_lidl], "Lidl"))
         guardar_progreso(todas_ofertas, parcial=True)
     except Exception as e:
         print(f"⚠️ Error extrayendo Lidl: {e}", flush=True)
@@ -1384,13 +1273,14 @@ def main():
     try:
         folletos_aldi = asyncio.run(obtener_folletos_aldi_playwright())
         print(f"[ALDI] Folletos obtenidos: {len(folletos_aldi)}", flush=True)
-        todas_ofertas.extend(procesar_folletos(folletos_aldi, "Aldi", api_key))
+        todas_ofertas.extend(procesar_folletos(folletos_aldi, "Aldi"))
         guardar_progreso(todas_ofertas, parcial=True)
     except Exception as e:
         print(f"⚠️ Error extrayendo ALDI: {e}", flush=True)
     finally:
         if DEBUG_ALDI:
-            with open("debug_aldi.json", "w", encoding="utf-8") as f:
+            os.makedirs(DIR_DIAG_ALDI, exist_ok=True)
+            with open(os.path.join(DIR_DIAG_ALDI, "debug_aldi.json"), "w", encoding="utf-8") as f:
                 json.dump(DEBUG_ALDI, f, ensure_ascii=False, indent=2)
 
     elapsed = round(time.time() - t0, 1)
